@@ -1,0 +1,27 @@
+# Credentials and local configuration
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+*.mobileprovision
+# Generated build output
+.theos/
+.theos-ci/
+packages/
+artifacts/
+MP3Helper/.build/
+MP3Helper/PreservedLAME/
+*.o
+*.a
+*.dylib
+*.deb
+*.log
+*.dSYM/
+.DS_Store
+__pycache__/
+# Private/proprietary historical inputs are never publication inputs
+Original/
+OriginalArtifacts/
+Baseline/
+Evidence/
