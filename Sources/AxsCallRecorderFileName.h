@@ -48,24 +48,17 @@ static inline BOOL AxsCallRecorderReadableRecordingName(NSString *name) {
     static NSRegularExpression *pattern; static dispatch_once_t once;
     dispatch_once(&once, ^{
         pattern = [NSRegularExpression regularExpressionWithPattern:
-            @"^(?:[^/\\\\:\\p{C}]{1,96}_)?(?:\\+?[0-9]{3,32}|未知号码)_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}(?:-[1-9][0-9]{0,2})?\\.mp3$"
+            @"^(?:[^/\\\\:\\p{C}]{1,96}_)?(?:\\+?[0-9]{3,32}|未知号码)(?:_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3})?(?:-[1-9][0-9]{0,2})?\\.mp3$"
             options:0 error:NULL];
     });
     NSRange whole = NSMakeRange(0, name.length);
     return NSEqualRanges([pattern rangeOfFirstMatchInString:name options:0 range:whole], whole);
 }
 static inline NSString *AxsCallRecorderPublishReadableRecording(NSString *path, NSString *number,
-                                                          NSString *contact, NSDate *started) {
+                                                          NSString *contact) {
     NSString *peer = AxsCallRecorderNormalizedPeerNumber(number) ?: @"未知号码";
     NSString *person = [peer isEqualToString:@"未知号码"] ? nil : AxsCallRecorderSafeContactComponent(contact);
-    NSDateFormatter *formatter = [NSDateFormatter new];
-    formatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
-    formatter.calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
-    formatter.timeZone = NSTimeZone.localTimeZone;
-    formatter.dateFormat = @"yyyy-MM-dd_HH-mm-ss-SSS";
-    NSString *stamp = [formatter stringFromDate:started ?: NSDate.date];
-    NSString *base = person.length ? [NSString stringWithFormat:@"%@_%@_%@", person, peer, stamp]
-                                  : [NSString stringWithFormat:@"%@_%@", peer, stamp];
+    NSString *base = person.length ? [NSString stringWithFormat:@"%@_%@", person, peer] : peer;
     int directory = open(path.stringByDeletingLastPathComponent.fileSystemRepresentation,
                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory < 0) return path;

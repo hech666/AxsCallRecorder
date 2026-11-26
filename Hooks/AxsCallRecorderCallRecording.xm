@@ -416,7 +416,6 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
     worker.axs_callrecorder_readyPath=[[directory stringByAppendingPathComponent:@"Diagnostics"] stringByAppendingPathComponent:[name stringByAppendingString:@".ready"]];
     _axs_callrecorder_worker=worker;_axs_callrecorder_active=YES;_axs_callrecorder_failed=NO;
     _axs_callrecorder_startedAt=NSDate.date.timeIntervalSince1970;
-    NSDate *recordingDate=[NSDate dateWithTimeIntervalSince1970:_axs_callrecorder_startedAt];
     AxsCallRecorderNamingContext *namingContext=[AxsCallRecorderNamingContext new];
     _axs_callrecorder_namingContext=namingContext;
     [namingContext axs_callrecorder_sample:_axs_callrecorder_cellularCenter];
@@ -436,7 +435,7 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
             NSDictionary *naming=[namingContext axs_callrecorder_finish];
             if(valid) {
                 @try {
-                    self->_axs_callrecorder_outputPath=AxsCallRecorderPublishReadableRecording(output,naming[@"number"],naming[@"contact"],recordingDate);
+                    self->_axs_callrecorder_outputPath=AxsCallRecorderPublishReadableRecording(output,naming[@"number"],naming[@"contact"]);
                 } @catch (__unused NSException *namingException) {
                     // Name enrichment must never turn a valid recording into a failure.
                     AxsCallRecorderRecordLog(@"readable naming unavailable; original recording retained");
