@@ -244,6 +244,8 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     _axs_callrecorder_search.obscuresBackgroundDuringPresentation = NO;
     _axs_callrecorder_search.searchBar.placeholder = @"搜索文件名或日期";
     self.navigationItem.searchController = _axs_callrecorder_search;
+    // Keep the search bar out of scroll-driven collapse while the table follows the safe area.
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"打开录音目录"
         style:UIBarButtonItemStylePlain target:self action:@selector(axs_callrecorder_openRecordingsFolder)];
