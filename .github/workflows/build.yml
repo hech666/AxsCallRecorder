@@ -1,0 +1,93 @@
+name: AxsCallRecorder Roothide
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      THEOS: ${{ github.workspace }}/.theos-ci
+      THEOS_PACKAGE_SCHEME: roothide
+      AXS_CALLRECORDER_LAME_PREFIX: ${{ github.workspace }}/MP3Helper/.build/arm64e/install
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize diagnostics
+        run: mkdir -p ci-diagnostics
+      - name: Select Xcode and install host tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          { xcode-select -p; xcrun --find clang; brew install dpkg ldid; } 2>&1 | tee ci-diagnostics/host-tools.log
+      - name: Fetch Theos and iOS 16.5 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/roothide/theos.git "$THEOS"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+          git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
+          cp -a "$RUNNER_TEMP/theos-sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+      - name: Verify staged public sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-source.py 2>&1 | tee ci-diagnostics/source-check.log
+      - name: Build pinned LAME arm64e library
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKROOT="$THEOS/sdks/iPhoneOS16.5.sdk" bash MP3Helper/build-lame-macos.sh 2>&1 | tee ci-diagnostics/lame-build.log
+      - name: Build Roothide arm64e package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('control'); s=p.read_text()
+          assert s.count('Architecture:') == 1, 'expected one Architecture field'
+          import re
+          s,n=re.subn(r'(?m)^Architecture:.*$', 'Architecture: iphoneos-arm64e', s)
+          assert n == 1
+          p.write_text(s)
+          PY
+          PACKAGE_VERSION="5.2.0-${GITHUB_RUN_NUMBER}" sh build.sh roothide 2>&1 | tee ci-diagnostics/theos-build.log
+      - name: Verify deb and stage relink materials
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB=$(python3 -c 'from pathlib import Path; p=list(Path("packages").glob("*.deb")); assert len(p)==1, p; print(p[0])')
+          { dpkg-deb --info "$DEB"; dpkg-deb --contents "$DEB"; python3 scripts/verify-ci.py package "$DEB"; } 2>&1 | tee ci-diagnostics/package-check.log
+          test -d artifacts/RealtimeRelink
+          mkdir -p artifacts/RealtimeRelink/MP3Helper/vendor
+          cp AxsCallRecorderBuild.mk artifacts/RealtimeRelink/
+          cp MP3Helper/build-lame-macos.sh artifacts/RealtimeRelink/MP3Helper/
+          cp MP3Helper/vendor/lame-3.100.tar.gz artifacts/RealtimeRelink/MP3Helper/vendor/
+          python3 scripts/verify-relink.py
+          (cd artifacts && zip -qr AxsCallRecorderRealtimeRelink.zip RealtimeRelink)
+      - name: Upload verified package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AxsCallRecorder-Roothide-${{ github.run_number }}
+          path: packages/*.deb
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload LGPL relink materials
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AxsCallRecorder-Relink-${{ github.run_number }}
+          path: artifacts/AxsCallRecorderRealtimeRelink.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload failure and verification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AxsCallRecorder-CI-logs-${{ github.run_number }}
+          path: ci-diagnostics/
+          if-no-files-found: warn
+          retention-days: 14

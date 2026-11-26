@@ -1,0 +1,11 @@
+Package: com.axs.callrecorder
+Name: 通话录音
+Version: 5.2.0-standalone6
+Architecture: iphoneos-arm
+Description: 实验性独立电话与微信通话录音；未经设备验证。
+Maintainer: Axs
+Author: Axs
+Section: Axs-Tweaks
+Depends: mobilesubstrate, preferenceloader
+Icon: https://axs66.github.io/pro/icon/callrecorder.png
+Sileodepiction: https://axs66.github.io/pro/sileodepiction/callrecorder/js.json
