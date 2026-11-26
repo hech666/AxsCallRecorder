@@ -32,20 +32,6 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>微信语音与视频通话自动录音</string>
-			<key>key</key>
-			<string>wechatCallRecordingEnabled</string>
-			<key>defaults</key>
-			<string>com.axs.callrecorder</string>
-			<key>default</key>
-			<false/>
-			<key>footerText</key>
-			<string>仅用于微信通话；启用后将自动录制并保存 MP3。请先告知并取得通话参与者同意。尚在适配 8.0.69 / iOS 16.6.1，未做设备验证。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
 			<string>显示通话录音列表入口</string>
 			<key>key</key>
 			<string>callRecordingListEnabled</string>

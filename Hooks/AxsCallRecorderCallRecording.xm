@@ -16,123 +16,7 @@
 #import "AxsCallRecorderPreferences.h"
 #import "AxsCallRecorderSwitches.h"
 #import "AxsCallRecorderControl.h"
-#import "AxsCallRecorderMetadata.h"
-#import "AxsCallRecorderWeChatBridge.h"
-#import <objc/message.h>
-
-// Metadata-only collector. Sources: Apple iOS16.5 CTCall.h; nst/iOS-Runtime-Headers
-// PrivateFrameworks/TelephonyUtilities.framework/{TUCallCenter,TUCall,TUHandle,TUCallProvider}.h.
-// No CT private dictionary keys, address function or direction constants assumed.
-static BOOL AxsMetadataABI(id object, NSString *selector, char type) {
-    NSMethodSignature *s=[object methodSignatureForSelector:NSSelectorFromString(selector)];
-    return s && s.numberOfArguments==2 && s.methodReturnType &&
-        s.methodReturnType[0]==type && s.methodReturnType[1]=='\0';
-}
-static id AxsMetadataObject(id object, NSString *selector) {
-    if(!AxsMetadataABI(object,selector,'@'))return nil;
-    return ((id(*)(id,SEL))objc_msgSend)(object,NSSelectorFromString(selector));
-}
-static BOOL AxsMetadataBool(id object, NSString *selector, BOOL *result) {
-    if(!AxsMetadataABI(object,selector,'B'))return NO;
-    *result=((bool(*)(id,SEL))objc_msgSend)(object,NSSelectorFromString(selector));return YES;
-}
-@interface AxsCallRecorderMetadataCollector : NSObject
-@property(nonatomic,strong) NSMutableDictionary *directions;
-@property(nonatomic,strong) NSMutableDictionary *session;
-@property(nonatomic,copy) NSString *boundID;
-@property(nonatomic) BOOL ambiguous;
-+ (instancetype)shared;
-- (void)observe:(CTCall *)call current:(NSSet *)current;
-- (void)begin:(NSSet *)current;
-- (void)sample:(CTCallCenter *)center;
-- (NSDictionary *)finish;
-@end
-@implementation AxsCallRecorderMetadataCollector
-+ (instancetype)shared {
-    static AxsCallRecorderMetadataCollector *c;static dispatch_once_t once;
-    dispatch_once(&once,^{c=[self new];c.directions=[NSMutableDictionary new];});return c;
-}
-- (void)observe:(CTCall *)call current:(NSSet *)current {
-    @try { @synchronized(self) {
-        NSString *key=call.callID,*state=call.callState;
-        if(![key isKindOfClass:NSString.class] || !key.length || key.length>256)return;
-        if([state isEqual:CTCallStateDialing])self.directions[key]=@"outgoing";
-        if([state isEqual:CTCallStateIncoming])self.directions[key]=@"incoming";
-        if(self.session){
-            if(current.count>1 || (![state isEqual:CTCallStateDisconnected] && ![key isEqual:self.boundID]))self.ambiguous=YES;
-            if([key isEqual:self.boundID] && self.directions[key])self.session[@"direction"]=self.directions[key];
-        }
-        if([state isEqual:CTCallStateDisconnected])[self.directions removeObjectForKey:key];
-        // Bounded in-memory only; clearing loses enrichment, not recording.
-        if(self.directions.count>32)[self.directions removeAllObjects];
-    }} @catch (__unused NSException *e) { @synchronized(self){self.ambiguous=YES;} }
-}
-- (void)begin:(NSSet *)current {
-    @try { @synchronized(self) {
-        self.session=[@{@"direction":@"unknown"} mutableCopy];self.boundID=nil;self.ambiguous=YES;
-        if(current.count!=1)return;
-        CTCall *call=current.anyObject;
-        NSString *key=call.callID;
-        if(![call.callState isEqual:CTCallStateConnected] || ![key isKindOfClass:NSString.class] || !key.length || key.length>256)return;
-        self.boundID=[key copy];self.ambiguous=NO;
-        if(self.directions[key])self.session[@"direction"]=self.directions[key];
-    }} @catch (__unused NSException *e) { @synchronized(self){self.ambiguous=YES;} }
-}
-- (void)sample:(CTCallCenter *)center {
-    // TUCallCenter's shared instance is queried only on main, with exact ABI
-    // guards. No selector invocation via guessed int/bool/object signatures.
-    dispatch_async(dispatch_get_main_queue(), ^{ @try {
-        NSSet *current=center.currentCalls;
-        @synchronized(self) {
-            if(!self.session || self.ambiguous)return;
-            if(current.count!=1){if(current.count>1)self.ambiguous=YES;return;}
-            if(![((CTCall *)current.anyObject).callID isEqual:self.boundID]){self.ambiguous=YES;return;}
-            if(![((CTCall *)current.anyObject).callState isEqual:CTCallStateConnected])return;
-            static void *framework;static dispatch_once_t once;
-            dispatch_once(&once,^{framework=dlopen("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/TelephonyUtilities",RTLD_LAZY|RTLD_LOCAL);});
-            if(!framework)return;
-            Class centerClass=NSClassFromString(@"TUCallCenter");
-            id tu=AxsMetadataObject(centerClass,@"sharedInstance");
-            id calls=AxsMetadataObject(tu,@"currentCalls");
-            if(![calls isKindOfClass:NSArray.class])return;
-            if([calls count]!=1){self.ambiguous=YES;return;}
-            id call=[calls firstObject];
-            if(![call isKindOfClass:NSClassFromString(@"TUCall")])return;
-            // Equal UUIDs are required, never positional or temporal matching.
-            NSString *tuID=AxsMetadataObject(call,@"callUUID");
-            NSUUID *a=[[NSUUID alloc]initWithUUIDString:self.boundID];
-            NSUUID *b=[tuID isKindOfClass:NSString.class]?[[NSUUID alloc]initWithUUIDString:tuID]:nil;
-            if(!a || !b || ![a isEqual:b])return;
-            BOOL conference=YES,cellular=NO;
-            id provider=AxsMetadataObject(call,@"provider");
-            if(![provider isKindOfClass:NSClassFromString(@"TUCallProvider")] ||
-               !AxsMetadataBool(provider,@"isTelephonyProvider",&cellular) || !cellular ||
-               !AxsMetadataBool(call,@"isConferenced",&conference))return;
-            if(conference){self.ambiguous=YES;return;}
-            BOOL outgoing=NO,incoming=NO;
-            if(AxsMetadataBool(call,@"isOutgoing",&outgoing) && AxsMetadataBool(call,@"isIncoming",&incoming) && outgoing!=incoming){
-                NSString *direction=outgoing?@"outgoing":@"incoming";
-                if(![self.session[@"direction"] isEqual:@"unknown"] && ![self.session[@"direction"] isEqual:direction]){self.ambiguous=YES;return;}
-                self.session[@"direction"]=direction;
-            }
-            id handle=AxsMetadataObject(call,@"handle");
-            if(![handle isKindOfClass:NSClassFromString(@"TUHandle")])return;
-            NSString *number=AxsMetadataObject(handle,@"value");
-            if(AxsCallRecorderMetadataPhone(number)){
-                if(self.session[@"number"] && ![self.session[@"number"] isEqual:number]){self.ambiguous=YES;return;}
-                self.session[@"number"]=[number copy];
-            }
-        }
-    } @catch (__unused NSException *e) { @synchronized(self){self.ambiguous=YES;} } });
-}
-- (NSDictionary *)finish {
-    @synchronized(self){
-        NSDictionary *result=self.ambiguous?@{@"direction":@"unknown"}:[self.session copy];
-        self.session=nil;self.boundID=nil;return result?:@{@"direction":@"unknown"};
-    }
-}
-@end
-
+#import "AxsCallRecorderNamingContext.h"
 
 static int AxsCallRecorderWriteControl(NSString *readyPath, BOOL aborting) {
     NSString *path = [readyPath.stringByDeletingPathExtension stringByAppendingPathExtension:@"control"];
@@ -236,7 +120,7 @@ static CFStringRef AxsCallRecorderCallIdentificationNotification;
 
 - (void)axs_callrecorder_showText:(NSString *)text color:(UIColor *)color hideAfter:(NSTimeInterval)delay {
     if (![NSThread isMainThread]) {
-        __weak __typeof(self) weakSelf = self;
+        __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf axs_callrecorder_showText:text color:color hideAfter:delay]; });
         return;
     }
@@ -249,7 +133,7 @@ static CFStringRef AxsCallRecorderCallIdentificationNotification;
     self.axs_callrecorder_window.hidden = NO;
     self.axs_callrecorder_window.alpha = 1.0;
     if (delay > 0.0) {
-        __weak __typeof(self) weakSelf = self;
+        __weak typeof(self) weakSelf = self;
         self.axs_callrecorder_hideTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(__unused NSTimer *timer) {
             if (weakSelf.axs_callrecorder_textVersion != textVersion) return;
             [UIView animateWithDuration:0.25 animations:^{ weakSelf.axs_callrecorder_window.alpha = 0.0; }
@@ -274,12 +158,6 @@ static CFStringRef AxsCallRecorderCallIdentificationNotification;
 
 // Signal and waitpid share one lock, so a reaped PID can never be signalled
 // after the kernel has recycled it. Escalation runs even after UI state clears.
-typedef NS_ENUM(NSUInteger, AxsCallRecorderRecordingSource) {
-    AxsCallRecorderRecordingSourceNone = 0,
-    AxsCallRecorderRecordingSourceCellular,
-    AxsCallRecorderRecordingSourceWeChat,
-};
-
 @interface AxsCallRecorderRecordingWorker : NSObject
 @property(nonatomic) pid_t axs_callrecorder_pid;
 @property(nonatomic, copy) NSString *axs_callrecorder_readyPath;
@@ -287,7 +165,6 @@ typedef NS_ENUM(NSUInteger, AxsCallRecorderRecordingSource) {
 @property(nonatomic) BOOL axs_callrecorder_abortRequested;
 @property(nonatomic) NSTimeInterval axs_callrecorder_stopTime;
 - (void)axs_callrecorder_requestStop;
-- (BOOL)axs_callrecorder_requestNormalStopAndReportAcceptance;
 - (void)axs_callrecorder_requestAbort;
 - (int)axs_callrecorder_wait:(pid_t *)result;
 @end
@@ -302,23 +179,6 @@ typedef NS_ENUM(NSUInteger, AxsCallRecorderRecordingSource) {
         AxsCallRecorderRecordLog(@"normal-stop control errno=%d ready=%d",code,ready);
         // SIGINT is fallback only; a successful file handshake does not depend on signal disposition.
         if(code && ready){errno=0;int rc=kill(self.axs_callrecorder_pid,SIGINT);int e=rc?errno:0;AxsCallRecorderRecordLog(@"stop fallback SIGINT rc=%d errno=%d",rc,e);}
-    }
-}
-- (BOOL)axs_callrecorder_requestNormalStopAndReportAcceptance {
-    @synchronized (self) {
-        if (self.axs_callrecorder_pid <= 0) return YES;
-        if (self.axs_callrecorder_abortRequested) return NO;
-        if (self.axs_callrecorder_stopSent) return YES;
-        BOOL firstRequest = self.axs_callrecorder_stopTime == 0;
-        if (firstRequest) self.axs_callrecorder_stopTime = NSProcessInfo.processInfo.systemUptime;
-        int code = AxsCallRecorderWriteControl(self.axs_callrecorder_readyPath, NO);
-        if (code == 0) self.axs_callrecorder_stopSent = YES;
-        BOOL ready = [NSFileManager.defaultManager fileExistsAtPath:self.axs_callrecorder_readyPath];
-        if (firstRequest) {
-            AxsCallRecorderRecordLog(@"WeChat normal-stop control errno=%d ready=%d", code, ready);
-            if (code && ready) { errno = 0; int rc = kill(self.axs_callrecorder_pid, SIGINT); AxsCallRecorderRecordLog(@"WeChat stop fallback rc=%d errno=%d", rc, rc ? errno : 0); }
-        }
-        return self.axs_callrecorder_stopSent;
     }
 }
 - (void)axs_callrecorder_requestAbort {
@@ -364,24 +224,16 @@ typedef NS_ENUM(NSUInteger, AxsCallRecorderRecordingSource) {
     NSString *_axs_callrecorder_outputPath;
     NSString *_axs_callrecorder_statusPath;
     NSUInteger _axs_callrecorder_generation;
-    AxsCallRecorderRecordingSource _axs_callrecorder_source;
-    NSString *_axs_callrecorder_sourceGeneration;
-    NSString *_axs_callrecorder_completedWeChatGeneration;
-    NSString *_axs_callrecorder_rejectedWeChatGeneration;
     BOOL _axs_callrecorder_active, _axs_callrecorder_finishing, _axs_callrecorder_failed;
     NSTimeInterval _axs_callrecorder_startedAt;
     AxsCallRecorderRecordingIndicator *_axs_callrecorder_indicator;
     CTCallCenter *_axs_callrecorder_cellularCenter;
+    AxsCallRecorderNamingContext *_axs_callrecorder_namingContext;
 }
 + (instancetype)axs_callrecorder_shared;
 - (void)axs_callrecorder_installTelephonyObserver;
 - (void)axs_callrecorder_handleCallStatus:(int)status;
 - (void)axs_callrecorder_stopLockedWithReason:(NSString *)reason;
-- (BOOL)axs_callrecorder_startLockedWithFileUUID:(NSString *)fileUUID source:(AxsCallRecorderRecordingSource)source;
-- (BOOL)axs_callrecorder_handleWeChatBrokerEvent:(AxsCallRecorderWeChatBridgeEvent)event
-                                      generation:(NSString *)generation
-                                             pid:(pid_t)pid
-                                          reason:(AxsCallRecorderWeChatBridgeStopReason)reason;
 @end
 
 static void AxsCallRecorderCallNotification(CFNotificationCenterRef center, void *observer,
@@ -449,19 +301,8 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
 }
 
 - (void)axs_callrecorder_preferencesChanged:(NSNotification *)notification {
-    // Both paths use the same source/generation guard. The broker retains and
-    // retries End until the normal-stop control has actually been persisted.
-    [AxsCallRecorderWeChatBridge axs_callrecorder_wechatBrokerPreferencesChanged];
     dispatch_async(_axs_callrecorder_queue, ^{
-        if (!AxsCallRecorderOn(@"wechatCallRecordingEnabled") &&
-            self->_axs_callrecorder_source == AxsCallRecorderRecordingSourceWeChat &&
-            (self->_axs_callrecorder_active || self->_axs_callrecorder_finishing))
-            (void)[self axs_callrecorder_handleWeChatBrokerEvent:AxsCallRecorderWeChatBridgeEnd
-                generation:self->_axs_callrecorder_sourceGeneration pid:0
-                reason:AxsCallRecorderWeChatBridgeDisabled];
-        if (!AxsCallRecorderOn(@"callRecordingEnabled") &&
-            self->_axs_callrecorder_source == AxsCallRecorderRecordingSourceCellular &&
-            self->_axs_callrecorder_active)
+        if (!AxsCallRecorderOn(@"callRecordingEnabled") && self->_axs_callrecorder_active)
             [self axs_callrecorder_stopLockedWithReason:@"设置已关闭"];
     });
 }
@@ -470,16 +311,17 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         _axs_callrecorder_cellularCenter = [CTCallCenter new];
-        __weak __typeof(self) weakSelf = self;
+        __weak typeof(self) weakSelf = self;
         _axs_callrecorder_cellularCenter.callEventHandler = ^(CTCall *call) {
             AxsCallRecorderCallRecorder *recorder = weakSelf;
             if (!recorder) return;
-            // Metadata only: no change to call/recording transitions.
-            @try {
-                [[AxsCallRecorderMetadataCollector shared] observe:call current:recorder->_axs_callrecorder_cellularCenter.currentCalls];
-                [[AxsCallRecorderMetadataCollector shared] sample:recorder->_axs_callrecorder_cellularCenter];
-            } @catch (__unused NSException *metadataException) {}
-            NSString *state = call.callState;
+            NSString *state = [call.callState copy];
+            NSString *namingID = [call.callID copy];
+            BOOL namingMultiple = recorder->_axs_callrecorder_cellularCenter.currentCalls.count > 1;
+            dispatch_async(recorder->_axs_callrecorder_queue, ^{
+                [recorder->_axs_callrecorder_namingContext axs_callrecorder_observeID:namingID state:state multiple:namingMultiple];
+                [recorder->_axs_callrecorder_namingContext axs_callrecorder_sample:recorder->_axs_callrecorder_cellularCenter];
+            });
             // No callID, phone number, address or contact details are logged.
             BOOL connected = [state isEqualToString:CTCallStateConnected];
             BOOL ended = [state isEqualToString:CTCallStateDisconnected];
@@ -493,13 +335,6 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
                 if (!otherConnected) [recorder axs_callrecorder_handleCallStatus:5];
             }
         };
-        [AxsCallRecorderWeChatBridge axs_callrecorder_startWeChatBrokerOnQueue:_axs_callrecorder_queue
-            callback:^BOOL(AxsCallRecorderWeChatBridgeEvent event, NSString *generation, pid_t pid,
-                           AxsCallRecorderWeChatBridgeStopReason reason) {
-                AxsCallRecorderCallRecorder *recorder = weakSelf;
-                return recorder ? [recorder axs_callrecorder_handleWeChatBrokerEvent:event
-                    generation:generation pid:pid reason:reason] : NO;
-            }];
         AxsCallRecorderRecordLog(@"module loaded; cellular fallback installed; enabled=%d", AxsCallRecorderOn(@"callRecordingEnabled"));
         void *handle = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY | RTLD_LOCAL);
         AxsCallRecorderCTGetDefault getDefault = handle ? (AxsCallRecorderCTGetDefault)dlsym(handle, "CTTelephonyCenterGetDefault") : NULL;
@@ -526,15 +361,8 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
     AxsCallRecorderRecordLog(@"telephony status=%d", status);
     dispatch_async(_axs_callrecorder_queue, ^{
         if (status == 1) {
-            // A shared -2/-3 tap must not keep running across a cellular
-            // connection. Stop only its current WeChat owner, then let the
-            // unchanged cellular start gate reject while finalization runs.
-            if (self->_axs_callrecorder_source == AxsCallRecorderRecordingSourceWeChat &&
-                self->_axs_callrecorder_active)
-                (void)[self axs_callrecorder_handleWeChatBrokerEvent:AxsCallRecorderWeChatBridgeEnd
-                    generation:self->_axs_callrecorder_sourceGeneration pid:0
-                    reason:AxsCallRecorderWeChatBridgeSuperseded];
             [self axs_callrecorder_startLocked];
+            [self->_axs_callrecorder_namingContext axs_callrecorder_sample:self->_axs_callrecorder_cellularCenter];
         } else if (status == 2 || status == 5) {
             // A rejected second call must not stop an already connected call.
             for (CTCall *current in self->_axs_callrecorder_cellularCenter.currentCalls) {
@@ -550,6 +378,7 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
 
 - (void)axs_callrecorder_probeGeneration:(NSUInteger)generation {
     if (generation != _axs_callrecorder_generation || !_axs_callrecorder_active) return;
+    [_axs_callrecorder_namingContext axs_callrecorder_sample:_axs_callrecorder_cellularCenter];
     NSDictionary *attributes=[NSFileManager.defaultManager attributesOfItemAtPath:_axs_callrecorder_statusPath error:NULL];
     NSString *value=[NSString stringWithContentsOfFile:_axs_callrecorder_statusPath encoding:NSUTF8StringEncoding error:NULL];
     BOOL progress=value.longLongValue>0;
@@ -567,52 +396,34 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),_axs_callrecorder_queue, ^{ [self axs_callrecorder_probeGeneration:generation]; });
 }
 - (void)axs_callrecorder_startLocked {
-    if (_axs_callrecorder_active || _axs_callrecorder_finishing ||
-        _axs_callrecorder_source != AxsCallRecorderRecordingSourceNone ||
-        !AxsCallRecorderOn(@"callRecordingEnabled")) return;
-    (void)[self axs_callrecorder_startLockedWithFileUUID:NSUUID.UUID.UUIDString
-                                                  source:AxsCallRecorderRecordingSourceCellular];
-}
-
-- (BOOL)axs_callrecorder_startLockedWithFileUUID:(NSString *)fileUUID
-                                           source:(AxsCallRecorderRecordingSource)source {
-    if (_axs_callrecorder_active || _axs_callrecorder_finishing ||
-        _axs_callrecorder_source != AxsCallRecorderRecordingSourceNone ||
-        source == AxsCallRecorderRecordingSourceNone || !fileUUID.length) return NO;
+    if (_axs_callrecorder_active || _axs_callrecorder_finishing || !AxsCallRecorderOn(@"callRecordingEnabled")) return;
     NSString *helper=AxsCallRecorderResolveHelper(@"AxsCallRecorderRealtime");
     NSString *directory=axs_callrecorder_recordingDirectory();
     if (!helper || ![NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:NULL]) {
         AxsCallRecorderRecordLog(@"realtime helper unavailable or data directory unwritable");
-        dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showFailure:@"组件或目录不可用"]; });return NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showFailure:@"组件或目录不可用"]; });return;
     }
-    NSString *name=[NSString stringWithFormat:@"AxsSpringTwelve-%@.mp3",fileUUID];
+    NSString *name=[NSString stringWithFormat:@"AxsSpringTwelve-%@.mp3",NSUUID.UUID.UUIDString];
     NSString *output=[directory stringByAppendingPathComponent:name];
     _axs_callrecorder_outputPath=output;
     _axs_callrecorder_statusPath=[[directory stringByAppendingPathComponent:@"Diagnostics"] stringByAppendingPathComponent:[name stringByAppendingString:@".status"]];
     pid_t pid=0;int error=0;
     if (!AxsCallRecorderSpawn(helper,@[output],&pid,&error)) {
         AxsCallRecorderRecordLog(@"realtime spawn failed errno=%d",error);
-        dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showFailure:@"无法启动采集"]; });return NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showFailure:@"无法启动采集"]; });return;
     }
     AxsCallRecorderRecordingWorker *worker=[AxsCallRecorderRecordingWorker new];worker.axs_callrecorder_pid=pid;
     worker.axs_callrecorder_readyPath=[[directory stringByAppendingPathComponent:@"Diagnostics"] stringByAppendingPathComponent:[name stringByAppendingString:@".ready"]];
     _axs_callrecorder_worker=worker;_axs_callrecorder_active=YES;_axs_callrecorder_failed=NO;
     _axs_callrecorder_startedAt=NSDate.date.timeIntervalSince1970;
-    _axs_callrecorder_source=source;
-    if (source == AxsCallRecorderRecordingSourceWeChat)
-        _axs_callrecorder_completedWeChatGeneration=nil;
-    _axs_callrecorder_sourceGeneration=source==AxsCallRecorderRecordingSourceWeChat?[fileUUID copy]:nil;
+    NSDate *recordingDate=[NSDate dateWithTimeIntervalSince1970:_axs_callrecorder_startedAt];
+    AxsCallRecorderNamingContext *namingContext=[AxsCallRecorderNamingContext new];
+    _axs_callrecorder_namingContext=namingContext;
+    [namingContext axs_callrecorder_sample:_axs_callrecorder_cellularCenter];
     NSUInteger generation=++_axs_callrecorder_generation;
-    if (source == AxsCallRecorderRecordingSourceCellular) {
-        @try {
-            [[AxsCallRecorderMetadataCollector shared] begin:_axs_callrecorder_cellularCenter.currentCalls];
-            [[AxsCallRecorderMetadataCollector shared] sample:_axs_callrecorder_cellularCenter];
-        } @catch (__unused NSException *metadataException) {}
-    }
     dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showText:@"正在启动实时录音" color:[UIColor colorWithWhite:.12 alpha:.94] hideAfter:0.]; });
     [self axs_callrecorder_probeGeneration:generation];
-    AxsCallRecorderRecordLog(@"one realtime helper spawned");
-    AxsCallRecorderRecordingSource recordingSource=source;
+    AxsCallRecorderRecordLog(@"one realtime helper spawned pid=%d",pid);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         pid_t waited=0;int status=[worker axs_callrecorder_wait:&waited];
         dispatch_async(self->_axs_callrecorder_queue, ^{
@@ -621,73 +432,29 @@ static BOOL AxsCallRecorderSpawn(NSString *path, NSArray<NSString *> *arguments,
             BOOL valid=stoppedNormally && waited==pid && WIFEXITED(status) && WEXITSTATUS(status)==0;
             struct stat info={};valid=valid && lstat(output.fileSystemRepresentation,&info)==0 && S_ISREG(info.st_mode) && info.st_size>0;
             if(valid){AVAudioFile *audio=[[AVAudioFile alloc]initForReading:[NSURL fileURLWithPath:output] error:NULL];valid=audio&&audio.length>0;}
-            AxsCallRecorderRecordLog(@"realtime helper exit=%d signal=%d valid=%d",WIFEXITED(status)?WEXITSTATUS(status):-1,WIFSIGNALED(status)?WTERMSIG(status):0,valid);
-            // Metadata is enrichment only. WeChat has no verified telephony
-            // identity, so save an unknown direction without a number.
-            @try {
-                NSDictionary *metadata=nil;
-                if (recordingSource == AxsCallRecorderRecordingSourceWeChat)
-                    metadata=@{@"direction":@"unknown"};
-                else
-                    metadata=[[AxsCallRecorderMetadataCollector shared] finish];
-                if(valid && metadata)(void)AxsCallRecorderMetadataWrite(name,metadata,&info);
-            } @catch (__unused NSException *metadataException) {}
-            if (recordingSource == AxsCallRecorderRecordingSourceWeChat)
-                self->_axs_callrecorder_completedWeChatGeneration=[fileUUID copy];
+            AxsCallRecorderRecordLog(@"realtime waited=%d exit=%d signal=%d valid=%d",waited,WIFEXITED(status)?WEXITSTATUS(status):-1,WIFSIGNALED(status)?WTERMSIG(status):0,valid);
+            NSDictionary *naming=[namingContext axs_callrecorder_finish];
+            if(valid) {
+                @try {
+                    self->_axs_callrecorder_outputPath=AxsCallRecorderPublishReadableRecording(output,naming[@"number"],naming[@"contact"],recordingDate);
+                } @catch (__unused NSException *namingException) {
+                    // Name enrichment must never turn a valid recording into a failure.
+                    AxsCallRecorderRecordLog(@"readable naming unavailable; original recording retained");
+                }
+            }
+            self->_axs_callrecorder_namingContext=nil;
             self->_axs_callrecorder_worker=nil;self->_axs_callrecorder_active=NO;self->_axs_callrecorder_finishing=NO;
-            self->_axs_callrecorder_source=AxsCallRecorderRecordingSourceNone;
-            self->_axs_callrecorder_sourceGeneration=nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if(valid){[self->_axs_callrecorder_indicator axs_callrecorder_showSaved];[[NSNotificationCenter defaultCenter]postNotificationName:AxsCallRecorderRecordingStateChanged object:nil];}
                 else [self->_axs_callrecorder_indicator axs_callrecorder_showFailure:@"实时采集未完成，请查诊断"];
             });
         });
     });
-    return YES;
 }
-
-- (BOOL)axs_callrecorder_handleWeChatBrokerEvent:(AxsCallRecorderWeChatBridgeEvent)event
-                                      generation:(NSString *)generation
-                                             pid:(pid_t)pid
-                                          reason:(AxsCallRecorderWeChatBridgeStopReason)reason {
-    (void)pid; (void)reason; // The bridge PID is never an audio-tap PID.
-    NSUUID *parsed=[generation isKindOfClass:NSString.class]?[[NSUUID alloc] initWithUUIDString:generation]:nil;
-    if (!parsed || ![parsed.UUIDString isEqualToString:generation]) return NO;
-    if (event == AxsCallRecorderWeChatBridgeBegin) {
-        BOOL cellularBusy=NO;
-        for (CTCall *call in _axs_callrecorder_cellularCenter.currentCalls)
-            if (![call.callState isEqualToString:CTCallStateDisconnected]) { cellularBusy=YES; break; }
-        BOOL allowed=!cellularBusy && AxsCallRecorderOn(@"wechatCallRecordingEnabled") &&
-            !_axs_callrecorder_active && !_axs_callrecorder_finishing &&
-            _axs_callrecorder_source==AxsCallRecorderRecordingSourceNone;
-        if (!allowed) { _axs_callrecorder_rejectedWeChatGeneration=[generation copy]; return NO; }
-        BOOL accepted=[self axs_callrecorder_startLockedWithFileUUID:generation
-            source:AxsCallRecorderRecordingSourceWeChat];
-        _axs_callrecorder_rejectedWeChatGeneration=accepted?nil:[generation copy];
-        return accepted;
-    }
-    if (event != AxsCallRecorderWeChatBridgeEnd) return NO;
-    if ([_axs_callrecorder_completedWeChatGeneration isEqualToString:generation]) return YES;
-    if ([_axs_callrecorder_rejectedWeChatGeneration isEqualToString:generation]) {
-        _axs_callrecorder_rejectedWeChatGeneration=nil;
-        return YES; // This exact Begin was rejected; it owns no recorder.
-    }
-    if (_axs_callrecorder_source!=AxsCallRecorderRecordingSourceWeChat ||
-        ![_axs_callrecorder_sourceGeneration isEqualToString:generation] ||
-        (!_axs_callrecorder_active && !_axs_callrecorder_finishing)) return NO;
-    if (_axs_callrecorder_active) {
-        _axs_callrecorder_active=NO;_axs_callrecorder_finishing=YES;
-        dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showText:@"正在完成MP3" color:[UIColor colorWithWhite:.12 alpha:.94] hideAfter:0.]; });
-    }
-    BOOL accepted=[_axs_callrecorder_worker axs_callrecorder_requestNormalStopAndReportAcceptance];
-    AxsCallRecorderRecordLog(@"WeChat normal-stop accepted=%d",accepted);
-    return accepted;
-}
-
 - (void)axs_callrecorder_stopLockedWithReason:(NSString *)reason {
-    if (!_axs_callrecorder_active ||
-        _axs_callrecorder_source!=AxsCallRecorderRecordingSourceCellular) return;
+    if (!_axs_callrecorder_active) return;
     _axs_callrecorder_active=NO;_axs_callrecorder_finishing=YES;
+    [_axs_callrecorder_namingContext axs_callrecorder_finish];
     [_axs_callrecorder_worker axs_callrecorder_requestStop];
     AxsCallRecorderRecordLog(@"normal-stop control finalize requested %@",reason?:@"");
     dispatch_async(dispatch_get_main_queue(), ^{ [self->_axs_callrecorder_indicator axs_callrecorder_showText:@"正在完成MP3" color:[UIColor colorWithWhite:.12 alpha:.94] hideAfter:0.]; });

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Fail-closed public source and Roothide deb checks; Python stdlib only."""
 from pathlib import Path
-import argparse, hashlib, os, plistlib, re, struct, subprocess, sys, tarfile, tempfile
+import argparse, hashlib, os, plistlib, re, runpy, struct, subprocess, sys, tarfile, tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-INJECTION = ["com.apple.springboard", "com.apple.mobilephone", "com.tencent.xin"]
-SWITCHES = ["callRecordingEnabled", "wechatCallRecordingEnabled",
-            "callRecordingListEnabled", "captureReplaceFavoritesTab",
-            "captureReplaceVoicemailTab"]
+INJECTION = ["com.apple.springboard", "com.apple.mobilephone"]
+SWITCHES = ["callRecordingEnabled", "callRecordingListEnabled",
+            "captureReplaceFavoritesTab", "captureReplaceVoicemailTab"]
 LAME_SHA256 = "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
 
 def need(ok, why):
@@ -18,6 +17,7 @@ def text(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 def source_check():
+    runpy.run_path(str(ROOT / "scripts/verify-stable-update.py"))["check"](ROOT)
     for name in ("Original", "OriginalArtifacts", "Baseline", "Evidence", "artifacts", "packages", "original-sha256.json"):
         need(not (ROOT / name).exists(), f"private/build-stage path must be absent: {name}")
     for name in ("Makefile", "AxsCallRecorderBuild.mk", "control", "build.sh",
@@ -33,7 +33,7 @@ def source_check():
     need(lame.is_file() and hashlib.sha256(lame.read_bytes()).hexdigest() == LAME_SHA256,
          "pinned unmodified LAME 3.100 source archive hash mismatch")
     inject = plistlib.loads((ROOT / "AxsCallRecorder.plist").read_bytes())
-    need(inject.get("Filter", {}).get("Bundles") == INJECTION, "injection bundle allowlist differs from contract")
+    need(inject.get("Filter") == {"Bundles": INJECTION}, "injection bundle allowlist differs from contract")
     root_plist = plistlib.loads((ROOT / "AxsCallRecorderPrefs/Resources/AxsCallRecorderRoot.plist").read_bytes())
     switches = [x for x in root_plist.get("items", []) if x.get("cell") == "PSSwitchCell"]
     need([x.get("key") for x in switches] == SWITCHES, "preference switch keys/order differ from contract")
@@ -139,12 +139,13 @@ def package_check(deb):
             ("usr/share/doc/AxsCallRecorder/LAME-COPYING", paths["license"]) ]}
         need(len(prefixes) == 1, "package install paths do not share one detected scheme prefix")
         print("Detected package scheme prefix:", "/".join(next(iter(prefixes)) ) or "(package root)")
-        need(plistlib.loads(paths["filter"].read_bytes()).get("Filter", {}).get("Bundles") == INJECTION,
+        need(plistlib.loads(paths["filter"].read_bytes()).get("Filter") == {"Bundles": INJECTION},
              "packaged injection filter mismatch")
         pref = plistlib.loads(paths["prefs_root"].read_bytes())
         switches = [x for x in pref.get("items", []) if x.get("cell") == "PSSwitchCell"]
-        need([x.get("key") for x in switches] == SWITCHES and all(x.get("default") is False for x in switches),
-             "packaged preference keys/defaults mismatch")
+        need([x.get("key") for x in switches] == SWITCHES
+             and all(x.get("defaults") == "com.axs.callrecorder" and x.get("default") is False for x in switches),
+             "packaged preference keys/order/domain/defaults mismatch")
         for key in ("dylib", "prefs", "helper"):
             need(paths[key].stat().st_mode & 0o7777 == 0o755, "compiled payload must be mode 0755")
             macho(paths[key], signature=True)

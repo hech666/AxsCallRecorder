@@ -1,8 +1,8 @@
 Package: com.axs.callrecorder
 Name: 通话录音
-Version: 5.2.0-standalone6
+Version: 5.2.0-standalone4
 Architecture: iphoneos-arm
-Description: 实验性独立电话与微信通话录音；未经设备验证。
+Description: 实验性独立蜂窝通话录音；双路内存实时MP3，未经设备验证。
 Maintainer: Axs
 Author: Axs
 Section: Axs-Tweaks

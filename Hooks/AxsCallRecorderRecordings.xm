@@ -15,8 +15,7 @@
 #import "AxsCallRecorderPaths.h"
 #import "AxsCallRecorderRecordingAccess.h"
 #import "AxsCallRecorderPlaybackSession.h"
-#import "AxsCallRecorderMetadata.h"
-#import "AxsCallRecorderContactName.h"
+#import "AxsCallRecorderFileName.h"
 
 @interface AxsCallRecorderRecording : NSObject
 @property(nonatomic, copy) NSString *axs_callrecorder_name;
@@ -24,10 +23,6 @@
 @property(nonatomic) unsigned long long axs_callrecorder_size;
 @property(nonatomic) unsigned long long axs_callrecorder_device;
 @property(nonatomic) unsigned long long axs_callrecorder_inode;
-@property(nonatomic, copy) NSString *axs_callrecorder_direction;
-@property(nonatomic, copy) NSString *axs_callrecorder_number;
-@property(nonatomic, copy) NSString *axs_callrecorder_contact;
-@property(nonatomic, copy) NSString *axs_callrecorder_title;
 @end
 @implementation AxsCallRecorderRecording
 @end
@@ -41,6 +36,7 @@ static NSURL *AxsCallRecorderRecordingsURL(void) {
 }
 static BOOL AxsCallRecorderOwnedRecordingName(NSString *name) {
     if (!name.length || ![name isEqualToString:name.lastPathComponent] || [name containsString:@"/"]) return NO;
+    if (AxsCallRecorderReadableRecordingName(name)) return YES;
     if ([name hasPrefix:@"AxsSpringTwelve-"] &&
         [@[@"mp3", @"m4a", @"mp4"] containsObject:name.pathExtension.lowercaseString])
         return name.stringByDeletingPathExtension.length > @"AxsSpringTwelve-".length;
@@ -97,15 +93,6 @@ static NSArray<AxsCallRecorderRecording *> *AxsCallRecorderReadRecordingIndex(NS
             record.axs_callrecorder_size = (unsigned long long)MAX((off_t)0, info.st_size);
             record.axs_callrecorder_device = (unsigned long long)info.st_dev;
             record.axs_callrecorder_inode = (unsigned long long)info.st_ino;
-            NSDictionary *metadata = AxsCallRecorderReadMetadata(directory, name, &info);
-            NSString *direction = metadata[@"direction"];
-            record.axs_callrecorder_direction = [direction isEqualToString:@"outgoing"] ? @"拨出" :
-                ([direction isEqualToString:@"incoming"] ? @"接入" : @"方向未知");
-            record.axs_callrecorder_number = metadata[@"number"];
-            record.axs_callrecorder_contact = AxsCallRecorderContactName(record.axs_callrecorder_number);
-            NSString *identity = record.axs_callrecorder_contact.length ? record.axs_callrecorder_contact : record.axs_callrecorder_number;
-            record.axs_callrecorder_title = identity.length ? [NSString stringWithFormat:@"%@ · %@", record.axs_callrecorder_direction, identity] :
-                [NSString stringWithFormat:@"%@ · %@", record.axs_callrecorder_direction, name];
             [records addObject:record];
         }
     }
@@ -233,8 +220,8 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
         _axs_callrecorder_filtered = @[];
         _axs_callrecorder_io = dispatch_queue_create("com.axs.callrecorder.recordings.io", DISPATCH_QUEUE_SERIAL);
         _axs_callrecorder_audioSession = [AxsCallRecorderPlaybackSession new];
-        __weak __typeof(self) weakSelf = self;
-        _axs_callrecorder_audioSession.onCall = ^{
+        __weak typeof(self) weakSelf = self;
+        _axs_callrecorder_audioSession.axs_callrecorder_onRevoked = ^{
             [weakSelf axs_callrecorder_stopPlayback];
         };
     }
@@ -318,9 +305,7 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     [center addObserver:self selector:@selector(axs_callrecorder_suspend:) name:UIApplicationWillResignActiveNotification object:nil];
     [center addObserver:self selector:@selector(axs_callrecorder_preferencesChanged:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [center addObserver:self selector:@selector(axs_callrecorder_reload) name:AxsCallRecorderRecordingAccessReady object:nil];
-    // Media playback must use the media volume and ignore the Ring/Silent switch.
-    for (NSString *name in @[AVAudioSessionInterruptionNotification, AVAudioSessionRouteChangeNotification, AVAudioSessionMediaServicesWereResetNotification])
-        [center addObserver:self selector:@selector(axs_callrecorder_audioChanged:) name:name object:nil];
+    // PlaybackSession distinguishes our category change from external audio takeover.
     [self axs_callrecorder_updatePlayer];
     // Initial content must not depend on a pull-to-refresh or a forwarded child appearance.
     [self axs_callrecorder_reload];
@@ -338,8 +323,8 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     [_axs_callrecorder_timer invalidate];
     _axs_callrecorder_player.delegate = nil;
     [_axs_callrecorder_player stop];
-    [_axs_callrecorder_audioSession finish];
-    _axs_callrecorder_audioSession.cellular.callEventHandler = nil;
+    _axs_callrecorder_audioSession.axs_callrecorder_onRevoked = nil;
+    [_axs_callrecorder_audioSession axs_callrecorder_finish];
     AxsCallRecorderRemoveRecordingSnapshot(_axs_callrecorder_snapshot);
 }
 - (void)axs_callrecorder_error:(NSString *)message {
@@ -382,8 +367,6 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     for (AxsCallRecorderRecording *record in _axs_callrecorder_records) {
         NSString *date = [_axs_callrecorder_dates stringFromDate:record.axs_callrecorder_date];
         if (!query.length || [record.axs_callrecorder_name rangeOfString:query options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound ||
-            [record.axs_callrecorder_title rangeOfString:query options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound ||
-            (record.axs_callrecorder_number.length && [record.axs_callrecorder_number rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound) ||
             [date rangeOfString:query options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound) [filtered addObject:record];
     }
     _axs_callrecorder_filtered = filtered;
@@ -399,11 +382,10 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AxsCallRecorderRecording"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AxsCallRecorderRecording"];
     AxsCallRecorderRecording *record = _axs_callrecorder_filtered[(NSUInteger)indexPath.row];
-    cell.textLabel.text = record.axs_callrecorder_title;
+    cell.textLabel.text = record.axs_callrecorder_name;
     cell.textLabel.numberOfLines = 2;
     cell.detailTextLabel.numberOfLines = 2;
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@",
-        record.axs_callrecorder_number.length ? [record.axs_callrecorder_number stringByAppendingString:@"\n"] : @"",
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@",
         [_axs_callrecorder_dates stringFromDate:record.axs_callrecorder_date],
         [NSByteCountFormatter stringFromByteCount:(long long)record.axs_callrecorder_size countStyle:NSByteCountFormatterCountStyleFile],
         record.axs_callrecorder_name.pathExtension.uppercaseString];
@@ -469,33 +451,6 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     }
     [self axs_callrecorder_stopPlayback];
 }
-- (void)axs_callrecorder_audioChanged:(NSNotification *)note {
-    if (!NSThread.isMainThread) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self axs_callrecorder_audioChanged:note]; });
-        return;
-    }
-    if ([note.name isEqualToString:AVAudioSessionInterruptionNotification]) {
-        if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] != AVAudioSessionInterruptionTypeBegan) return;
-        // The system/another audio owner is taking over. Do not deactivate it.
-        [_axs_callrecorder_audioSession abandon];
-        [self axs_callrecorder_stopPlayback];
-    } else if ([note.name isEqualToString:AVAudioSessionMediaServicesWereResetNotification]) {
-        [_axs_callrecorder_audioSession abandon];
-        [self axs_callrecorder_stopPlayback];
-    } else {
-        AVAudioSessionRouteChangeReason reason = (AVAudioSessionRouteChangeReason)[note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
-        // Our category change can arrive asynchronously, after play() has begun.
-        if (reason == AVAudioSessionRouteChangeReasonCategoryChange) {
-            if (!_axs_callrecorder_audioSession.owned || _axs_callrecorder_audioSession.acquiring || _axs_callrecorder_audioSession.releasing || [_axs_callrecorder_audioSession matches]) return;
-            [_axs_callrecorder_audioSession abandon];
-            [self axs_callrecorder_stopPlayback];
-        } else if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
-            [_axs_callrecorder_player pause]; // Unplugging headphones must not leak playback to speaker.
-            [_axs_callrecorder_audioSession finish];
-            [self axs_callrecorder_updatePlayer];
-        }
-    }
-}
 - (void)axs_callrecorder_prepare:(AxsCallRecorderRecording *)record share:(BOOL)share {
     if (!AxsCallRecorderOn(@"callRecordingListEnabled") || self.presentedViewController) return;
     if (!share) [self axs_callrecorder_stopPlayback];
@@ -541,16 +496,19 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
                     owner->_axs_callrecorder_player = player;
                     player.delegate = owner;
                     NSError *sessionError = nil;
-                    BOOL sessionReady = [owner->_axs_callrecorder_audioSession begin:&sessionError];
-                    if (token != owner->_axs_callrecorder_actionToken || owner->_axs_callrecorder_player != player) return;
-                    if (!sessionReady) {
+                    BOOL ready = [owner->_axs_callrecorder_audioSession axs_callrecorder_begin:&sessionError];
+                    // prepareToPlay may activate audio too; acquire Playback BEFORE it.
+                    if (ready && token == owner->_axs_callrecorder_actionToken)
+                        ready = [player prepareToPlay];
+                    if (ready && token == owner->_axs_callrecorder_actionToken &&
+                        [owner->_axs_callrecorder_audioSession axs_callrecorder_matches]) ready = [player play];
+                    else ready = NO;
+                    if (!ready || token != owner->_axs_callrecorder_actionToken ||
+                        ![owner->_axs_callrecorder_audioSession axs_callrecorder_matches]) {
+                        [player stop]; // Also covers synchronous cancellation inside prepare/play.
+                        BOOL report = token == owner->_axs_callrecorder_actionToken;
                         [owner axs_callrecorder_stopPlayback];
-                        [owner axs_callrecorder_error:sessionError.localizedDescription ?: @"媒体播放会话暂不可用，请在挂断后重试。"];
-                        return;
-                    }
-                    if (![player play]) {
-                        [owner axs_callrecorder_stopPlayback];
-                        [owner axs_callrecorder_error:@"无法开始播放；请确认电话音频会话当前可用。"];
+                        if (report) [owner axs_callrecorder_error:sessionError.localizedDescription ?: @"无法开始播放；请确认电话音频会话当前可用。"];
                         return;
                     }
                     owner->_axs_callrecorder_timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
@@ -567,16 +525,15 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     if (!AxsCallRecorderOn(@"callRecordingListEnabled")) { [self axs_callrecorder_stopPlayback]; return; }
     if (_axs_callrecorder_player.isPlaying) {
         [_axs_callrecorder_player pause];
-        [_axs_callrecorder_audioSession finish];
+        [_axs_callrecorder_audioSession axs_callrecorder_finish];
     } else if (_axs_callrecorder_player) {
         NSError *error = nil;
         AVAudioPlayer *player = _axs_callrecorder_player;
-        NSUInteger token = _axs_callrecorder_actionToken;
-        BOOL ready = [_axs_callrecorder_audioSession begin:&error];
-        if (token != _axs_callrecorder_actionToken || player != _axs_callrecorder_player) return;
-        if (!ready || ![player play]) {
+        BOOL ready = [_axs_callrecorder_audioSession axs_callrecorder_begin:&error];
+        if (!ready || player != _axs_callrecorder_player || ![player play] ||
+            ![_axs_callrecorder_audioSession axs_callrecorder_matches]) {
             [player pause];
-            [_axs_callrecorder_audioSession finish];
+            [_axs_callrecorder_audioSession axs_callrecorder_finish];
             [self axs_callrecorder_error:error.localizedDescription ?: @"无法恢复播放。"];
         }
     }
@@ -588,8 +545,8 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     _axs_callrecorder_timer = nil;
     _axs_callrecorder_player.delegate = nil;
     [_axs_callrecorder_player stop];
+    [_axs_callrecorder_audioSession axs_callrecorder_finish];
     _axs_callrecorder_player = nil;
-    [_axs_callrecorder_audioSession finish];
     _axs_callrecorder_selected = nil;
     AxsCallRecorderRemoveRecordingSnapshot(_axs_callrecorder_snapshot);
     _axs_callrecorder_snapshot = nil;
@@ -610,7 +567,7 @@ static BOOL AxsCallRecorderDeleteRecording(AxsCallRecorderRecording *record, NSE
     _axs_callrecorder_share.enabled = available;
     _axs_callrecorder_seek.enabled = available;
     [_axs_callrecorder_play setTitle:_axs_callrecorder_player.isPlaying ? @"暂停" : @"播放" forState:UIControlStateNormal];
-    _axs_callrecorder_nowPlaying.text = _axs_callrecorder_selected.axs_callrecorder_title ?: @"选择录音以播放；左滑可分享或删除";
+    _axs_callrecorder_nowPlaying.text = _axs_callrecorder_selected.axs_callrecorder_name ?: @"选择录音以播放；左滑可分享或删除";
     NSTimeInterval duration = MAX(0, _axs_callrecorder_player.duration);
     NSTimeInterval elapsed = MAX(0, _axs_callrecorder_player.currentTime);
     if (!isfinite(duration)) duration = 0;

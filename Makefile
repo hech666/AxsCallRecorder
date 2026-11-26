@@ -1,13 +1,11 @@
 include AxsCallRecorderBuild.mk
-INSTALL_TARGET_PROCESSES = SpringBoard MobilePhone WeChat
-AxsCallRecorder_CCFLAGS = -std=c++17
+INSTALL_TARGET_PROCESSES = SpringBoard MobilePhone
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = AxsCallRecorder
 AxsCallRecorder_FILES = $(wildcard Hooks/*.xm Sources/*.m Sources/*.mm)
-AxsCallRecorder_CFLAGS = -fobjc-arc -I./Headers -I./Sources -Wall -Wextra
-# Keep known baseline warnings visible; all other Theos -Werror diagnostics remain fatal.
-AxsCallRecorder_CFLAGS += -Wno-error=deprecated-declarations -Wno-error=unused-parameter
+AxsCallRecorder_CFLAGS = -fobjc-arc -I./Headers -I./Sources -Wall -Wextra -Wno-error=deprecated-declarations -Wno-error=unused-parameter
+AxsCallRecorder_CCFLAGS = -std=gnu++17
 AxsCallRecorder_FRAMEWORKS = UIKit QuartzCore CoreGraphics CoreFoundation Foundation AVFoundation CoreTelephony Contacts CallKit
 AxsCallRecorder_LIBRARIES = substrate
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
